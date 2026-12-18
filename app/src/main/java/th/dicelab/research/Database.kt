@@ -32,6 +32,7 @@ interface RoundDao {
     @Insert(onConflict=OnConflictStrategy.ABORT) suspend fun insert(round: RoundRecord)
     @Update suspend fun update(round: RoundRecord)
     @Query("SELECT * FROM rounds ORDER BY startedNs DESC") suspend fun all(): List<RoundRecord>
+    @Query("SELECT * FROM rounds WHERE session=:session ORDER BY indexInSession") suspend fun inSession(session: String): List<RoundRecord>
     @Query("DELETE FROM rounds WHERE session=:session") suspend fun deleteSession(session: String)
     @Query("DELETE FROM rounds") suspend fun clear()
 }

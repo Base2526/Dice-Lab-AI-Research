@@ -108,4 +108,31 @@ class UiFlowTest {
             click(s,"จบชุด")
         }
     }
+
+    @Test fun quickRoundWithCameraPermission() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED &&
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)
+        launch().use { s ->
+            click(s,"ทดลองด่วน · เปิดกล้อง")
+            var ready=false
+            repeat(90) {
+                if(!ready) {
+                    s.onActivity { a -> ready=hasPrefix(a.window.decorView,"รอบ 1/10 · รอเขย่า") }
+                    if(!ready) Thread.sleep(200)
+                }
+            }
+            assertTrue("Quick calibration and camera ready",ready)
+            click(s,"เริ่ม / จบรอบเอง"); click(s,"เริ่ม / จบรอบเอง")
+            var locked=false
+            repeat(30) {
+                if(!locked) {
+                    s.onActivity { a -> locked=find(a.window.decorView,"รอบ 1/10 · ล็อกคำประเมินแล้ว เปิดแก้วและกรอกผลจริง")!=null }
+                    if(!locked) Thread.sleep(200)
+                }
+            }
+            assertTrue(locked)
+            click(s,"บันทึกผลจริง"); assertTrue(waitDialog("บันทึก"))
+        }
+    }
 }

@@ -25,6 +25,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.room.Room
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -40,13 +42,16 @@ class MainActivity : ComponentActivity() {
     private val pale=0xffe9f1ec.toInt()
     private val muted=0xffa7c6cb.toInt()
     private lateinit var db: LabDatabase
-    private val vision=VisionTracker()
+    @Volatile private var vision=VisionTracker()
     private val audio=AudioEngine()
     private val phoneMotion by lazy { PhoneMotion(this) }
     private val analysis=Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider?=null
+    private var frameSource: FrameSource?=null
     private var boundCamera: androidx.camera.core.Camera?=null
     private var front=false
+    private var cameraId: String?=null
+    private var cameraLabel="กล้องเริ่มต้น"
     private var torch=false
     private var exposureLocked=false
     @Volatile private var exposureNs: Long?=null
@@ -70,6 +75,14 @@ class MainActivity : ComponentActivity() {
     private var round=1
     private var selected=false
     private var stopAfterRound=false
+    private var quickMode=false
+    private var quickPending=false
+    private var roiTouched=false
+    private var quickJob: Job?=null
+    private var quickSession=""
+    private var quickRows: List<RoundRecord> = emptyList()
+    private var quickProfileAt=0L
+    private val sessionTotal get()=10
     private var started=0L
     private var lastMotion=0L
     private var lastUi=0L
@@ -116,6 +129,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vision=VisionTracker(prefs.getBoolean("opencv",true))
         val testDatabase=(applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0 &&
             intent.getBooleanExtra("in_memory_test_database",false)
         db=if(testDatabase) Room.inMemoryDatabaseBuilder(applicationContext,LabDatabase::class.java).build()
@@ -128,24 +142,33 @@ class MainActivity : ComponentActivity() {
         activePolicy=prefs.getString("active_policy","") ?: ""
         listOf("model.json","model-fusion.json","model-image_only.json","model-audio_only.json").forEach { name ->
             runCatching { File(filesDir,name).takeIf { it.exists() }?.let {
-                val m=CountModel.parse(it.readText()); models[m.modality]=m
+                val m=CountModel.parse(it.readText())
+                val bin=File(filesDir,"model-${m.modality}.tflite")
+                val golden=File(filesDir,"model-${m.modality}.golden.json")
+                if(bin.exists() && golden.exists()) runCatching { m.attachLite(bin.readBytes(),golden.readText()) }
+                models.put(m.modality,m)?.close()
             } }
         }
         home()
     }
     private fun home() {
         closeCamera()
-        cameraPage=false; armed=false; shaking=false; machine.reset()
+        cameraPage=false; armed=false; shaking=false; quickMode=false; quickPending=false; machine.reset()
         val root=column()
         root.addView(label("DICE LAB",30,mint))
         root.addView(label("AI Research Pro",22))
+        root.addView(label("ติดตามภาพ · ${vision.backend}",14,muted))
         root.addView(label("ห้องทดลองภาพและเสียงสำหรับลูกเต๋า 3 ลูก",16,muted))
         root.addView(Space(this),LinearLayout.LayoutParams(1,dp(24)))
-        root.addView(button("เปิดกล้องและเริ่มทดลอง") { requestCamera() })
+        root.addView(button("ทดลองวนอัตโนมัติ · ปิดฝา–เขย่า–เปิดฝา") {
+            startActivity(android.content.Intent(this,CycleActivity::class.java))
+        })
+        root.addView(button("ทดลองด่วน · เปิดกล้อง") { quickMode=true; quickPending=true; requestCamera() })
+        root.addView(button("เปิดกล้องและเริ่มทดลอง") { quickMode=false; quickPending=false; requestCamera() })
         root.addView(row(button("สถิติ") { statistics() },button("ตั้งค่า") { settings() }))
         root.addView(button("โหมดสาธิต") { demo() })
         root.addView(label("โอกาสพื้นฐานของเลขเดียวใน 3 ลูก 42.13% เมื่อยุติธรรมและเป็นอิสระ",15,muted))
-        root.addView(label("โมเดล  "+(if(models.isEmpty()) "ไม่มีโมเดล" else models.values.joinToString { "${it.modality} ${if(it.modality in availableModels() && it.policyId==activePolicy) "พร้อมใช้ในชุดที่ตรวจรับ" else "ยังไม่พร้อมใช้"}" }),15,muted))
+        root.addView(label("โมเดล  "+(if(models.isEmpty()) "ไม่มีโมเดล" else models.values.joinToString { "${it.modality} · ${it.runtimeName} · ${if(it.modality in availableModels() && it.policyId==activePolicy) "พร้อมใช้ในชุดที่ตรวจรับ" else "ยังไม่พร้อมใช้"}" }),15,muted))
         if(availableModels().isEmpty()) root.addView(label("ยังประเมินความแม่นยำไม่ได้",15,0xffffc857.toInt()))
         root.addView(label("ผลจำลองไม่ยืนยันแต้มใต้แก้วทึบ ต้องทดสอบด้วยผลจริง",14,muted))
         setContentView(root)
@@ -161,17 +184,13 @@ class MainActivity : ComponentActivity() {
     }
     private fun toast(s: String)=Toast.makeText(this,s,Toast.LENGTH_SHORT).show()
     private fun cameraScreen() {
-        cameraPage=true; armed=false; shaking=false; waiting=null; busy=false
+        cameraPage=true; armed=false; shaking=false; waiting=null; busy=false; roiTouched=false
+        quickSession=""; quickRows=emptyList()
         val root=column()
         root.addView(label("กล้องทดลอง  /  Dice Lab",21,mint))
-        root.addView(row(button("สลับกล้อง") {
+        root.addView(row(button("เลือกกล้อง") {
             if(armed || shaking || waiting!=null) toast("จบชุดทดลองก่อนสลับกล้อง")
-            else {
-                val selector=if(!front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-                if(runCatching { provider?.hasCamera(selector)==true }.getOrDefault(false)) {
-                    front=!front; torch=false; preview?.let(::bindCamera)
-                } else toast("ไม่พบกล้องที่เลือก")
-            }
+            else chooseCamera()
         },button("ไฟแฟลช") {
             val camera=boundCamera
             if(camera==null || !camera.cameraInfo.hasFlashUnit()) toast("กล้องนี้ไม่มีแฟลช")
@@ -193,6 +212,18 @@ class MainActivity : ComponentActivity() {
             if(armed || shaking || waiting!=null) toast("จบชุดทดลองก่อนหยุดไมค์")
             else { audio.stop(); toast("หยุดไมโครโฟนแล้ว") }
         }))
+        root.addView(button("แนะนำกรอบแก้วจากภาพ") {
+            if(armed || shaking || waiting!=null) toast("จบชุดก่อนเปลี่ยนกรอบ")
+            else {
+                val suggestion=vision.suggestCup()
+                if(suggestion==null) toast("ยังหากรอบไม่ได้ · แตะภาพเพื่อเลือกเอง")
+                else android.app.AlertDialog.Builder(this).setTitle("ยืนยันกรอบที่แนะนำ")
+                    .setMessage("จุดกึ่งกลาง ${"%.0f".format(suggestion.x*100)}%, ${"%.0f".format(suggestion.y*100)}% · กรุณาตรวจว่าเป็นแก้วจริง")
+                    .setNegativeButton("ยกเลิก",null).setPositiveButton("ใช้กรอบนี้") { _,_ ->
+                        vision.select(suggestion.x,suggestion.y); toast("เลือกกรอบแล้ว")
+                    }.show()
+            }
+        })
         val frame=FrameLayout(this)
         val pv=PreviewView(this).apply {
             scaleType=PreviewView.ScaleType.FILL_CENTER
@@ -212,7 +243,11 @@ class MainActivity : ComponentActivity() {
                 .setView(ReplayView(this).apply { minimumHeight=dp(300) })
                 .setPositiveButton("ปิด",null).show()
         }))
-        root.addView(row(button("เริ่มชุด 10 รอบ") { startSession() },button("บันทึกผลจริง") { truthDialog() }))
+        val startButton=if(quickMode) button("ทดลองด่วนรอบถัดไป") {
+            if(armed || shaking || waiting!=null || busy) toast("จบรอบปัจจุบันก่อน")
+            else preview?.let(::startQuickWhenReady)
+        } else button("เริ่มชุด 10 รอบ") { startSession() }
+        root.addView(row(startButton,button("บันทึกผลจริง") { truthDialog() }))
         root.addView(row(button("เริ่ม / จบรอบเอง") { manualRound() },button("จบชุด") { stopSession() },
             button("ปิดกล้อง") {
                 if(armed || shaking || waiting!=null || busy) toast("กดจบชุดหรือบันทึกผลรอบปัจจุบันก่อน")
@@ -220,6 +255,18 @@ class MainActivity : ComponentActivity() {
             }))
         setContentView(root)
         bindCamera(pv)
+    }
+    private fun chooseCamera() {
+        val cameras=provider?.let(CameraCatalog::choices).orEmpty()
+        if(cameras.isEmpty()) { toast("ยังไม่พบกล้องที่ Android เปิดให้ใช้งาน"); return }
+        val labels=cameras.map { it.label }.toTypedArray()
+        android.app.AlertDialog.Builder(this).setTitle("เลือกกล้องที่ Android ตรวจพบ")
+            .setItems(labels) { _,i ->
+                cameraId=cameras[i].id; cameraLabel=cameras[i].label; torch=false
+                front=cameras[i].facing==android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
+                requestedFps=30
+                preview?.let(::bindCamera)
+            }.setNegativeButton("ปิด",null).show()
     }
     @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
     private fun toggleExposure() {
@@ -252,8 +299,8 @@ class MainActivity : ComponentActivity() {
     private fun supportedFps(fps: Int): android.util.Range<Int>? = runCatching {
         val cm=getSystemService(android.hardware.camera2.CameraManager::class.java)
         val facing=if(front) android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT else android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
-        cm.cameraIdList.asSequence().map { cm.getCameraCharacteristics(it) }
-            .filter { it.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING)==facing }
+        cm.cameraIdList.asSequence().filter { cameraId==null || it==cameraId }.map { cm.getCameraCharacteristics(it) }
+            .filter { cameraId!=null || it.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING)==facing }
             .flatMap { it.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.asSequence() ?: emptySequence() }
             .filter { it.upper==fps && it.lower==fps }.firstOrNull()
     }.getOrNull()
@@ -280,15 +327,18 @@ class MainActivity : ComponentActivity() {
                 val p=pb.build().also { it.setSurfaceProvider(pv.surfaceProvider) }
                 exposureLocked=false; exposureNs=null; focusState=null
                 val a=ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-                a.setAnalyzer(analysis) { image ->
-                    try {
-                        val f=vision.analyze(image)
+                frameSource?.stop()
+                frameSource=CameraXFrameSource(a,analysis).also { source ->
+                    source.start({ frame ->
+                        val f=vision.analyze(frame)
                         runOnUiThread { if(cameraPage && preview===pv) onFrame(f) }
-                    } finally { image.close() }
+                    }, { error -> runOnUiThread {
+                        if(cameraPage && preview===pv) status?.text="อ่านภาพไม่ได้ · ${error.message}"
+                    } })
                 }
                 val v=if(rawVideo) VideoCapture.withOutput(Recorder.Builder().build()) else null
                 val cp=provider!!
-                val selector=if(front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                val selector=cameraId?.let(CameraCatalog::selector) ?: if(front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
                 cp.unbindAll()
                 if(v!=null) {
                     try { boundCamera=cp.bindToLifecycle(this,selector,p,a,v); video=v }
@@ -296,14 +346,54 @@ class MainActivity : ComponentActivity() {
                 } else { boundCamera=cp.bindToLifecycle(this,selector,p,a); video=null }
                 vision.reset()
                 if(prefs.getBoolean("phone_motion",true)) phoneMotion.start()
+                if(quickPending) startQuickWhenReady(pv)
             } catch(e: Exception) { status?.text="เปิดกล้องไม่ได้ · ${e.message}" }
         },ContextCompat.getMainExecutor(this))
     }
+    private fun startQuickWhenReady(pv: PreviewView) {
+        quickPending=false
+        quickJob?.cancel()
+        quickJob=lifecycleScope.launch {
+            val canUseAudio=granted(Manifest.permission.RECORD_AUDIO)
+            var calibrating=false
+            if(quickProfileAt==0L || System.nanoTime()-quickProfileAt>60_000_000_000L) audio.noiseProfile.reset()
+            if(canUseAudio && !audio.noiseProfile.snapshot(System.nanoTime()).calibrated) {
+                status?.text="ทดลองด่วน · วัดเสียงพื้นหลัง 8 วินาที กรุณายังไม่เขย่า"
+                calibrating=audio.calibrate()
+            }
+            val stable=StableCupSuggestion()
+            var acquired=false
+            repeat(if(calibrating) 9 else 4) {
+                delay(if(calibrating) 1000 else 300)
+                if(!cameraPage || preview!==pv) return@launch
+                if(!roiTouched && !acquired) {
+                    val candidate=stable.observe(vision.suggestCup())
+                    if(candidate!=null) { vision.select(candidate.x,candidate.y); acquired=true }
+                }
+            }
+            if(!cameraPage || preview!==pv || armed || busy || waiting!=null) return@launch
+            var id=prefs.getString("quick_session",null) ?: "quick-${UUID.randomUUID()}"
+            var rows=withContext(Dispatchers.IO) { db.rounds().inSession(id) }
+            if(rows.size>=10 || rows.any { it.featureVersion!=vision.featureVersion }) {
+                id="quick-${UUID.randomUUID()}"; rows=emptyList()
+            }
+            if(!cameraPage || preview!==pv || armed || busy || waiting!=null) return@launch
+            quickSession=id; quickRows=rows
+            prefs.edit().putString("quick_session",id).apply()
+            val calibrated=audio.noiseProfile.snapshot(System.nanoTime()).calibrated
+            if(calibrating && calibrated) quickProfileAt=System.nanoTime()
+            startSession(allowNoAudio=!canUseAudio || !calibrated)
+            if(armed) status?.text="ทดลองด่วน · จัดแก้วในกรอบแล้วเริ่มเขย่า"
+        }
+    }
     private fun closeCamera() {
+        quickJob?.cancel(); quickJob=null; quickPending=false
+        quickProfileAt=0L
         armed=false; shaking=false
         recording?.stop(); recording=null
         audio.stop()
         phoneMotion.stop()
+        frameSource?.stop(); frameSource=null
         provider?.unbindAll(); video=null; boundCamera=null; torch=false
         preview=null; overlay=null; graph=null
     }
@@ -329,7 +419,7 @@ class MainActivity : ComponentActivity() {
             status?.text=if(waiting!=null) "รอบที่ล็อกแล้ว · กรอกผลจริง" else "กลับสู่กล้อง · เริ่มชุดทดลองใหม่"
         }
     }
-    override fun onDestroy() { closeCamera(); analysis.shutdown(); db.close(); super.onDestroy() }
+    override fun onDestroy() { closeCamera(); analysis.shutdown(); models.values.forEach { it.close() }; db.close(); super.onDestroy() }
     private fun updateStrip() {
         roundStrip?.text="รอบ  "+(1..10).joinToString("  ") { i -> "$i${roundMarks[i-1]}" }
     }
@@ -366,12 +456,19 @@ class MainActivity : ComponentActivity() {
         }
         if(shaking || waiting!=null || busy) { toast("บันทึกผลรอบปัจจุบันก่อน"); return }
         machine.reset(); machine.move(RoundState.READY)
-        session=UUID.randomUUID().toString(); round=1; selected=false; stopAfterRound=false
-        roundMarks.fill("·"); updateStrip()
+        session=if(quickMode) quickSession else UUID.randomUUID().toString()
+        round=if(quickMode) (quickRows.maxOfOrNull { it.indexInSession } ?: 0)+1 else 1
+        selected=quickMode && quickRows.any { it.selectedNumber!=null }
+        stopAfterRound=quickMode
+        roundMarks.fill("·")
+        if(quickMode) quickRows.filter { it.indexInSession in 1..10 }.forEach {
+            roundMarks[it.indexInSession-1]=if(it.selectedNumber!=null) "●" else "–"
+        }
+        updateStrip()
         armed=true; high=0
         useAudio=!allowNoAudio && granted(Manifest.permission.RECORD_AUDIO) && profile.calibrated
         if(useAudio) audio.start() else audio.stop()
-        status?.text="รอบ 1/10 · รอเขย่า · เสียง ${if(audio.error==null && audio.sampleRate>0) "พร้อม" else "ไม่พร้อม"}"
+        status?.text="รอบ $round/10 · รอเขย่า · เสียง ${if(audio.error==null && audio.sampleRate>0) "พร้อม" else "ไม่พร้อม"}"
         lastDistribution=null; lastDistributionNumber=null
         result?.text="รอข้อมูลก่อนเปิดแก้ว · แตะเพื่อคำนวณผลตอบแทน"
     }
@@ -412,9 +509,9 @@ class MainActivity : ComponentActivity() {
             else if(now-lastMotion<=300000000L && machine.state==RoundState.SETTLING) machine.move(RoundState.SHAKING)
             features.add(f)
             val elapsed=(now-started)/1e9
-            status?.text="รอบ $round/10 · กำลังเขย่า · ${"%.1f".format(elapsed)} วินาที · ${if(rawAudio||rawVideo) "บันทึกสื่อ" else "วิเคราะห์สด"}"
+            status?.text="รอบ $round/$sessionTotal · กำลังเขย่า · ${"%.1f".format(elapsed)} วินาที · ${if(rawAudio||rawVideo) "บันทึกสื่อ" else "วิเคราะห์สด"}"
             if((now-lastMotion>1000000000L && elapsed>.4) || elapsed>20) lockRound()
-        } else status?.text="รอบ $round/10 · รอเขย่า · ${"%.1f".format(analysisFps)} FPS วิเคราะห์ · ${f.width}×${f.height} · ${"%.1f".format(f.processingMs)} ms" +
+        } else status?.text="รอบ $round/$sessionTotal · รอเขย่า · ${"%.1f".format(analysisFps)} FPS วิเคราะห์ · ${f.width}×${f.height} · ${"%.1f".format(f.processingMs)} ms" +
             (exposureNs?.let { " · แสง ${"%.1f".format(it/1e6)} ms" } ?: "") +
             (focusState?.let { state -> when(state) {
                 android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
@@ -467,7 +564,7 @@ class MainActivity : ComponentActivity() {
                     lifecycleScope.launch {
                         try {
                             withContext(Dispatchers.IO) { db.rounds().update(rec.copy(status=rec.status+"_INCOMPLETE")) }
-                            waiting=null; armed=false; audio.stop(); machine.reset()
+                            waiting=null; armed=false; audio.stop(keepCalibration=quickMode); machine.reset()
                             status?.text="จบชุด · รอบสุดท้ายไม่มีผลจริง"
                         } catch(e: Exception) { toast("บันทึกสถานะไม่ได้") } finally { busy=false }
                     }
@@ -498,10 +595,10 @@ class MainActivity : ComponentActivity() {
         else -> reason
     }
     private fun availableModels(): Set<String> {
-        val candidate=models.values.firstOrNull { it.policyId==activePolicy && it.qualified } ?: return emptySet()
+        val candidate=models.values.firstOrNull { it.policyId==activePolicy && it.qualified && it.featureVersion==vision.featureVersion } ?: return emptySet()
         val required=candidate.requiredModalities
         if(required.isEmpty() || required.any { models[it]?.let { m ->
-                !m.qualified || m.policyId!=activePolicy || m.requiredModalities!=required
+                !m.qualified || m.policyId!=activePolicy || m.requiredModalities!=required || m.featureVersion!=vision.featureVersion
             } != false }) return emptySet()
         return required
     }
@@ -550,6 +647,9 @@ class MainActivity : ComponentActivity() {
             put("camera_width",lastFrame?.width?:0); put("camera_height",lastFrame?.height?:0)
             put("last_frame_processing_ms",lastFrame?.processingMs?:0.0)
             put("frame_timing",JSONObject(features.timing()))
+            put("tracking_backend",vision.backend); put("flow_foreground_points",lastFrame?.foregroundPoints?:0)
+            put("flow_background_points",lastFrame?.backgroundPoints?:0)
+            put("camera_source",cameraLabel); put("camera_id",cameraId?:JSONObject.NULL)
             put("exposure_ns",exposureNs?:JSONObject.NULL); put("focus_state",focusState?:JSONObject.NULL)
             put("phone_accel_samples",phone.accelerationSamples); put("phone_gyro_samples",phone.gyroSamples)
             put("phone_accel_rms_m_s2",phone.accelerationRms); put("phone_gyro_rms_rad_s",phone.gyroRms)
@@ -563,8 +663,9 @@ class MainActivity : ComponentActivity() {
             put("filtered_impact_times_s",JSONArray(a.filteredImpactTimes))
             put("modality",mode?:JSONObject.NULL); put("skip_reason",skipReason)
         }
+        env.put("model_runtime",model?.runtimeName?:JSONObject.NULL)
         val rec=RoundRecord(UUID.randomUUID().toString(),session,round,started,stop,System.nanoTime(),
-            featuresJson=JSONArray(vector.toList()).toString(),selectedNumber=choice?.number,
+            featuresJson=JSONArray(vector.toList()).toString(),featureVersion=vision.featureVersion,selectedNumber=choice?.number,
             hypothesisNumber=hypothesis,probability=choice?.hitProbability,
             countProbJson=choice?.let { JSONArray(it.countProbabilities.toList()).toString() },
             modelVersion=model?.version ?: "none",qualityOk=quality,
@@ -577,11 +678,12 @@ class MainActivity : ComponentActivity() {
                 waiting=rec
                 roundMarks[round-1]=if(choice!=null) "●" else "–"; updateStrip()
                 if(choice!=null) selected=true
-                status?.text="รอบ $round/10 · ล็อกคำประเมินแล้ว เปิดแก้วและกรอกผลจริง"
+                status?.text="รอบ $round/$sessionTotal · ล็อกคำประเมินแล้ว เปิดแก้วและกรอกผลจริง"
+                if(quickMode) window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM)
                 val detail=estimates?.joinToString("  ") { "${it.number} ${DiceMath.percent(it.hitProbability)}" }
                 result?.text=(if(choice!=null) "ประเมินเลข ${choice.number} · ${DiceMath.percent(choice.hitProbability)} (ทดลอง)"
                     else "ข้ามรอบ · ${reasonText(skipReason)}") +
-                    (detail?.let { "\n$it" } ?: "")
+                    (detail?.let { "\n$it" } ?: "\nเลขทดลอง $target · พื้นฐาน ${DiceMath.percent(91.0/216)} เมื่อยุติธรรมและเป็นอิสระ")
             } catch(e: Exception) { machine.reset(); toast("บันทึกไม่ได้ · เริ่มชุดใหม่"); status?.text="บันทึกไม่สำเร็จ" }
             finally { busy=false }
         }
@@ -607,7 +709,7 @@ class MainActivity : ComponentActivity() {
                         val hit=dice.contains(rec.hypothesisNumber)
                         result?.text="ผลจริง ${dice.joinToString(" · ")} · ${if(hit) "เลขทดลองถูก" else "เลขทดลองไม่ถูก"}"
                         if(round>=10 || stopAfterRound) {
-                            armed=false; audio.stop(); stopAfterRound=false
+                            armed=false; audio.stop(keepCalibration=quickMode); stopAfterRound=false
                             status?.text="${if(round>=10) "ครบ 10 รอบ" else "จบชุดแล้ว"} · ${if(selected) "เลือก 1 รอบ" else "ข้ามทั้งชุด"}"
                         }
                         else {
@@ -639,18 +741,24 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun settings() {
-        val items=arrayOf("เก็บเสียงดิบ PCM (48 kHz หรืออัตราที่เครื่องรายงาน)","เก็บวิดีโอแต่ละรอบ","นำเข้าโมเดล JSON","เครื่องคำนวณผลตอบแทน","เลือกเลขทดลองเริ่มต้น","สภาพแวดล้อมการทดลอง","ใช้เซนเซอร์การเคลื่อนไหวโทรศัพท์")
-        val checks=booleanArrayOf(rawAudio,rawVideo,false,false,false,false,prefs.getBoolean("phone_motion",true))
+        val items=arrayOf("เก็บเสียงดิบ PCM (48 kHz หรืออัตราที่เครื่องรายงาน)","เก็บวิดีโอแต่ละรอบ","นำเข้าโมเดล JSON / LiteRT ZIP","เครื่องคำนวณผลตอบแทน","เลือกเลขทดลองเริ่มต้น","สภาพแวดล้อมการทดลอง","ใช้เซนเซอร์การเคลื่อนไหวโทรศัพท์","ใช้ OpenCV optical flow")
+        val checks=booleanArrayOf(rawAudio,rawVideo,false,false,false,false,prefs.getBoolean("phone_motion",true),prefs.getBoolean("opencv",true))
         android.app.AlertDialog.Builder(this).setTitle("ตั้งค่าการทดลอง")
             .setMultiChoiceItems(items,checks) { dialog,which,checked ->
                 when(which) {
                     0 -> { rawAudio=checked; prefs.edit().putBoolean("audio",checked).apply() }
                     1 -> { rawVideo=checked; prefs.edit().putBoolean("video",checked).apply() }
-                    2 -> { dialog.dismiss(); openModel.launch(arrayOf("application/json","text/plain","application/octet-stream")) }
+                    2 -> { dialog.dismiss(); openModel.launch(arrayOf("application/json","text/plain","application/octet-stream","application/zip")) }
                     3 -> { dialog.dismiss(); calculator() }
                     5 -> { dialog.dismiss(); environmentSettings() }
                     6 -> { prefs.edit().putBoolean("phone_motion",checked).apply()
                         if(cameraPage && !armed && !shaking) { if(checked) phoneMotion.start() else phoneMotion.stop() }
+                    }
+                    7 -> {
+                        if(!cameraPage) {
+                            prefs.edit().putBoolean("opencv",checked).apply(); vision=VisionTracker(checked)
+                            if(checked && !OpticalFlow.available) toast("OpenCV เริ่มไม่ได้ · ใช้ตัวติดตามเดิม")
+                        }
                     }
                     4 -> {
                         dialog.dismiss()
@@ -680,11 +788,17 @@ class MainActivity : ComponentActivity() {
     private val openModel=registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri!=null) {
             runCatching {
-                val bytes=contentResolver.openInputStream(uri)!!.use { it.readBytes() }
-                require(bytes.size<5_000_000) { "ไฟล์ใหญ่เกินไป" }
-                val text=bytes.toString(Charsets.UTF_8)
+                val bytes=contentResolver.openInputStream(uri)!!.use { ModelPackage.readLimited(it) }
+                val pack=if(bytes.size>=4 && bytes[0]==0x50.toByte() && bytes[1]==0x4b.toByte()) ModelPackage.unzip(bytes) else null
+                val text=(pack?.get("model.json")?:bytes).toString(Charsets.UTF_8)
                 val parsed=CountModel.parse(text)
-                File(filesDir,"model-${parsed.modality}.json").writeText(text); models[parsed.modality]=parsed
+                if(pack!=null) parsed.attachLite(pack.getValue("model.tflite"),pack.getValue("golden.json").toString(Charsets.UTF_8))
+                val binary=File(filesDir,"model-${parsed.modality}.tflite")
+                val golden=File(filesDir,"model-${parsed.modality}.golden.json")
+                if(pack!=null) {
+                    binary.writeBytes(pack.getValue("model.tflite")); golden.writeBytes(pack.getValue("golden.json"))
+                } else { binary.delete(); golden.delete() }
+                File(filesDir,"model-${parsed.modality}.json").writeText(text); models.put(parsed.modality,parsed)?.close()
                 activePolicy=parsed.policyId; prefs.edit().putString("active_policy",activePolicy).apply()
             }.onSuccess { toast("นำเข้าโมเดลแล้ว · ใช้เพื่อการทดลอง"); if(!cameraPage) home() }
                 .onFailure { toast("ไฟล์โมเดลไม่ตรงรูปแบบ") }
@@ -764,10 +878,12 @@ class MainActivity : ComponentActivity() {
             .setNegativeButton("ปิด",null).show()
     }
     private fun manageSession(id: String, rows: List<RoundRecord>) {
-        val completed=rows.filter { it.truthJson!=null && !it.demo }.sortedBy { it.indexInSession }
-        val labels=completed.map { "รอบ ${it.indexInSession} · ${it.truthJson}" }.toTypedArray()
+        val completed=rows.filter { !it.demo }.sortedBy { it.indexInSession }
+        val labels=completed.map { "รอบ ${it.indexInSession} · ${it.truthJson ?: "ยังไม่มีผลจริง"}" }.toTypedArray()
         android.app.AlertDialog.Builder(this).setTitle("ชุด ${id.take(8)}")
-            .setItems(labels) { _,i -> correctTruth(completed[i]) }
+            .setItems(labels) { _,i ->
+                if(completed[i].truthJson==null) labelIncomplete(completed[i]) else correctTruth(completed[i])
+            }
             .setNegativeButton("กลับ",null)
             .setPositiveButton("ลบชุด") { _,_ ->
                 android.app.AlertDialog.Builder(this).setTitle("ลบชุดนี้?")
@@ -788,8 +904,31 @@ class MainActivity : ComponentActivity() {
                     }.show()
             }.show()
     }
+    private fun labelIncomplete(rec: RoundRecord) {
+        val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),0,dp(16),0) }
+        val inputs=(1..3).map { i ->
+            box.addView(label("ลูกที่ $i",14))
+            Spinner(this).also {
+                it.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,(1..6).map(Int::toString))
+                box.addView(it)
+            }
+        }
+        android.app.AlertDialog.Builder(this).setTitle("เพิ่มผลจริง · รอบ ${rec.indexInSession}")
+            .setMessage("กรอกเฉพาะเมื่อทราบแต้มจริงของรอบนี้") .setView(box)
+            .setNegativeButton("ยกเลิก",null).setPositiveButton("บันทึก") { _,_ ->
+                val env=JSONObject(rec.environmentJson).put("label_source","manual_late")
+                val updated=rec.copy(truthJson=JSONArray(inputs.map { it.selectedItemPosition+1 }).toString(),
+                    revealedNs=System.nanoTime(),status=rec.status+"_COMPLETE_LATE",environmentJson=env.toString())
+                lifecycleScope.launch {
+                    try { withContext(Dispatchers.IO) { db.rounds().update(updated) }; statistics() }
+                    catch(e: Exception) { toast("บันทึกผลจริงไม่ได้") }
+                }
+            }.show()
+    }
     private fun correctTruth(rec: RoundRecord) {
         val old=JSONArray(rec.truthJson ?: return)
+        val env=JSONObject(rec.environmentJson)
+        val auto=env.optString("label_source")=="auto_pips"
         val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),0,dp(16),0) }
         val inputs=(0..2).map { i ->
             box.addView(label("ลูกที่ ${i+1}",14))
@@ -798,18 +937,27 @@ class MainActivity : ComponentActivity() {
                 it.setSelection((old.optInt(i,1)-1).coerceIn(0,5)); box.addView(it)
             }
         }
-        android.app.AlertDialog.Builder(this).setTitle("แก้ผลจริง · รอบ ${rec.indexInSession}").setView(box)
-            .setMessage("ระบบเก็บค่าเดิมและเวลาแก้ไข คำประเมินเดิมจะคงอยู่")
-            .setNegativeButton("ยกเลิก",null).setPositiveButton("บันทึกการแก้ไข") { _,_ ->
+        android.app.AlertDialog.Builder(this).setTitle("ตรวจผลจริง · รอบ ${rec.indexInSession}").setView(box)
+            .setMessage(if(auto) "ตรวจแต้มกับลูกเต๋าจริงหรือหลักฐานอิสระก่อนยืนยัน ระบบจะเก็บประวัติหากแก้ค่า"
+                else "ระบบเก็บค่าเดิมและเวลาแก้ไข คำประเมินเดิมจะคงอยู่")
+            .setNegativeButton("ยกเลิก",null).setPositiveButton(if(auto) "ยืนยันจากที่เห็นจริง" else "บันทึกการแก้ไข") { _,_ ->
                 val newTruth=JSONArray(inputs.map { it.selectedItemPosition+1 })
                 val audit=JSONArray(rec.auditJson)
-                audit.put(JSONObject().apply {
-                    put("at_epoch_ms",System.currentTimeMillis()); put("previous_truth",old); put("new_truth",newTruth)
-                })
+                val unchanged=(0 until old.length()).all { old.optInt(it)==newTruth.optInt(it) }
+                if(auto) {
+                    env.put("original_label_source","auto_pips")
+                    env.put("label_source","manual_verified")
+                    env.put("verified_at_epoch_ms",System.currentTimeMillis())
+                }
+                if(!auto || !unchanged) {
+                    audit.put(JSONObject().apply {
+                        put("at_epoch_ms",System.currentTimeMillis()); put("previous_truth",old); put("new_truth",newTruth)
+                    })
+                }
                 lifecycleScope.launch {
                     try {
-                        withContext(Dispatchers.IO) { db.rounds().update(rec.copy(truthJson=newTruth.toString(),auditJson=audit.toString())) }
-                        toast("บันทึกการแก้ไขแล้ว"); statistics()
+                        withContext(Dispatchers.IO) { db.rounds().update(rec.copy(truthJson=newTruth.toString(),auditJson=audit.toString(),environmentJson=env.toString())) }
+                        toast("บันทึกผลตรวจแล้ว"); statistics()
                     } catch(e: Exception) { toast("บันทึกการแก้ไขไม่ได้") }
                 }
             }.show()
@@ -954,6 +1102,7 @@ class MainActivity : ComponentActivity() {
                 if(shaking || waiting!=null) return true
                 val b=bounds()
                 val x=(e.x-b[0])/b[2]
+                roiTouched=true
                 vision.select(if(front) 1-x else x,(e.y-b[1])/b[3])
                 preview?.let { pv ->
                     val point=pv.meteringPointFactory.createPoint(e.x,e.y)

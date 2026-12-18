@@ -32,3 +32,16 @@ class StateTest {
         assertEquals(RoundState.READY,m.state)
     }
 }
+
+class CupSuggestionTest {
+    @Test fun requiresStableHighScoringCandidates() {
+        val stable=StableCupSuggestion()
+        val a=CupSuggestion(.5f,.5f,.8)
+        assertNull(stable.observe(a))
+        assertNull(stable.observe(a.copy(score=.2)))
+        assertNull(stable.observe(a))
+        assertNull(stable.observe(a.copy(x=.51f)))
+        assertNotNull(stable.observe(a))
+        assertNull(stable.observe(a.copy(x=.8f)))
+    }
+}

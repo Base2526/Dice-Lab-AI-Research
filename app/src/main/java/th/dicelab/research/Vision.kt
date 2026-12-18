@@ -5,12 +5,18 @@ import kotlin.math.*
 
 data class MotionFrame(val ns: Long,val speed: Double,val quality: Double,val brightness: Double,
     val sharpness: Double,val cx: Float,val cy: Float,val aspect: Float,val cameraNs: Long,
-    val cameraShift: Double=0.0,val processingMs: Double=0.0,val width: Int=0,val height: Int=0)
+    val cameraShift: Double=0.0,val processingMs: Double=0.0,val width: Int=0,val height: Int=0,
+    val foregroundPoints: Int=0,val backgroundPoints: Int=0)
 
-class VisionTracker {
+class VisionTracker(preferOpenCv: Boolean=true) {
     private val w=96
     private val h=128
     private var prev: IntArray?=null
+    @Volatile private var latest: IntArray?=null
+    private val optical=if(preferOpenCv && OpticalFlow.available) OpticalFlow() else null
+    val featureVersion get()=if(optical!=null) Features.VERSION else Features.LEGACY_VERSION
+    val backend get()=if(optical!=null) "OpenCV LK" else "Legacy block matching"
+    fun suggestCup(): CupSuggestion? = latest?.let { runCatching { optical?.suggest(it,w,h) }.getOrNull() }
     @Volatile private var resetRequested=false
     @Volatile var centerX=.5f
         private set
@@ -21,11 +27,13 @@ class VisionTracker {
     }
     fun reset() { resetRequested=true }
     fun analyze(image: ImageProxy): MotionFrame {
+        return analyze(LumaFrame.from(image))
+    }
+    fun analyze(frame: LumaFrame): MotionFrame {
         val received=System.nanoTime()
-        val plane=image.planes[0]
-        val buf=plane.buffer
+        val buf=frame.bytes
         val base=buf.position()
-        val iw=image.width; val ih=image.height; val rotation=image.imageInfo.rotationDegrees
+        val iw=frame.width; val ih=frame.height; val rotation=frame.rotation
         val aspect=if(rotation==90||rotation==270) ih.toFloat()/iw else iw.toFloat()/ih
         val a=IntArray(w*h)
         for(y in 0 until h) for(x in 0 until w) {
@@ -38,11 +46,12 @@ class VisionTracker {
             }
             val xx=(raw.first*iw).toInt().coerceIn(0,iw-1)
             val yy=(raw.second*ih).toInt().coerceIn(0,ih-1)
-            val pos=base+yy*plane.rowStride+xx*plane.pixelStride
+            val pos=base+yy*frame.rowStride+xx*frame.pixelStride
             a[y*w+x]=if(pos<buf.limit()) buf.get(pos).toInt() and 255 else 0
         }
         if(resetRequested) { prev=null; resetRequested=false }
         val old=prev
+        latest=a
         var brightness=0.0; var sharp=0.0
         for(y in 1 until h-1) for(x in 1 until w-1) {
             val i=y*w+x; brightness+=a[i]
@@ -50,7 +59,17 @@ class VisionTracker {
         }
         val denom=(w-2.0)*(h-2)
         var speed=0.0; var quality=0.0; var cameraShift=0.0
-        if(old!=null) {
+        var fgPoints=0; var bgPoints=0
+        if(old!=null && optical!=null) {
+            val flow=runCatching { optical!!.measure(old,a,w,h,centerX,centerY) }.getOrDefault(FlowMeasurement())
+            quality=flow.quality; cameraShift=flow.backgroundShift
+            fgPoints=flow.foregroundPoints; bgPoints=flow.backgroundPoints
+            if(quality>.2) {
+                centerX=(centerX+flow.dx.toFloat()/w).coerceIn(.16f,.84f)
+                centerY=(centerY+flow.dy.toFloat()/h).coerceIn(.16f,.84f)
+                speed=flow.relativeSpeed
+            }
+        } else if(old!=null) {
             // Translation-only background compensation using border samples.
             var gx=0; var gy=0; var gc=Double.MAX_VALUE
             for(dy in -3..3) for(dx in -3..3) {
@@ -82,7 +101,7 @@ class VisionTracker {
         }
         prev=a
         return MotionFrame(received,speed,quality,brightness/denom,sharp/denom,centerX,centerY,aspect,
-            image.imageInfo.timestamp,cameraShift,(System.nanoTime()-received)/1e6,iw,ih)
+            frame.cameraTimestampNs,cameraShift,(System.nanoTime()-received)/1e6,iw,ih,fgPoints,bgPoints)
     }
 }
 

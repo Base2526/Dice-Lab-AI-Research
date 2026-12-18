@@ -41,7 +41,7 @@
       "type": "integer"
     },
     "feature_version": {
-      "const": "motion-audio-v2"
+      "enum": ["motion-audio-v2", "motion-audio-v3", "motion-audio-cycle-v1"]
     },
     "features": {
       "type": "array",

@@ -191,14 +191,15 @@ class AudioEngine {
             snr ?: 20*log10((rms+1e-9)/(noise+1e-9)),
             DoubleArray(13) { mfccSum[it]/d },frames,quality,levels.toList(),filteredOnsets,rawImpactTimes.toList(),filteredImpactTimes.toList())
     }
-    fun stop() {
+    fun stop(keepCalibration: Boolean=false) {
         running.set(false)
         runCatching { recorder?.stop() }
         thread?.join(1000)
         synchronized(lock) { collecting=false; runCatching { output?.close() }; output=null }
         runCatching { recorder?.release() }; recorder=null; thread=null
         sampleRate=0; level=0.0; spectrum=FloatArray(0); rawSpectrum=FloatArray(0)
-        waveform=FloatArray(0); liveImpacts=emptyList(); noiseProfile.reset()
+        waveform=FloatArray(0); liveImpacts=emptyList()
+        if(!keepCalibration) noiseProfile.reset()
     }
 }
 

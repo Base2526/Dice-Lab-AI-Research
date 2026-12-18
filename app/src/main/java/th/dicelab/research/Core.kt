@@ -28,7 +28,10 @@ object DiceMath {
 }
 
 object Features {
-    const val VERSION = "motion-audio-v2"
+    const val LEGACY_VERSION = "motion-audio-v2"
+    const val VERSION = "motion-audio-v3"
+    const val CYCLE_VERSION = "motion-audio-cycle-v1"
+    val supportedVersions = setOf(LEGACY_VERSION, VERSION, CYCLE_VERSION)
     val names = listOf("duration_s","speed_mean_px","speed_max_px","speed_std_px",
         "track_quality","brightness","sharpness","audio_rms","audio_peak",
         "audio_filtered_centroid_hz","audio_filtered_flux","audio_filtered_onsets_per_s","audio_filtered_interval_s","audio_snr_db") +

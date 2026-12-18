@@ -100,3 +100,19 @@ def test_corrected_truth_excluded_by_default(tmp_path):
     path=tmp_path/"data.jsonl"
     path.write_text(json.dumps(row)+"\n"+json.dumps({**row,"id":"b","truth_audit":[{"new_truth":[1,2,3]}]}))
     assert [r["id"] for r in load(path)]==["a"]
+
+
+def test_cycle_labels_require_review(tmp_path):
+    import json
+    from pipeline import load,CYCLE_VERSION
+    row={"id":"a","session_id":"s","round":1,"started_ns":1,"stopped_ns":2,
+         "locked_ns":3,"revealed_ns":4,"feature_version":CYCLE_VERSION,"features":[0]*27,
+         "truth":[1,2,3],"environment":{"label_source":"auto_pips"}}
+    verified={**row,"id":"b","truth":[2,3,4],"environment":{"label_source":"manual_verified",
+        "original_label_source":"auto_pips","verified_at_epoch_ms":100},
+        "truth_audit":[{"previous_truth":[1,2,3],"new_truth":[2,3,4]}]}
+    invalid={**row,"id":"c","environment":{"cycle_invalid":True}}
+    path=tmp_path/"cycle.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in (row,verified,invalid)))
+    assert [r["id"] for r in load(path)]==["b"]
+    assert [r["id"] for r in load(path,allow_auto_labels=True)]==["a","b"]

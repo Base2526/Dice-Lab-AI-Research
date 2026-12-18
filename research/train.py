@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
 from scipy.special import logsumexp, softmax
-from pipeline import FEATURES, VERSION, load, arrays, split_for_deployment, predict, evaluate, domain_mask, modality_rows, modality_mask, noise_group_report, qualifies, routed_evaluation
+from pipeline import FEATURES, VERSION, SUPPORTED_VERSIONS, load, arrays, split_for_deployment, predict, evaluate, domain_mask, modality_rows, modality_mask, noise_group_report, qualifies, routed_evaluation
 
 def fit_head(x,y,xc,yc,l2=1.0):
     mean=x.mean(axis=0); scale=x.std(axis=0); scale[scale<1e-8]=1
@@ -42,10 +42,13 @@ def main():
     p.add_argument("--report",default="evaluation.json"); p.add_argument("--seed",type=int,default=42)
     p.add_argument("--threshold",type=float,default=.65)
     p.add_argument("--allow-synthetic",action="store_true")
+    p.add_argument("--feature-version",choices=sorted(SUPPORTED_VERSIONS))
+    p.add_argument("--allow-auto-labels",action="store_true",help="Research only; disables deployment approval")
     args=p.parse_args()
     if not 0<args.threshold<=1: p.error("threshold must be in (0,1]")
-    rows=load(args.dataset,args.allow_synthetic)
+    rows=load(args.dataset,args.allow_synthetic,args.feature_version,args.allow_auto_labels)
     synthetic=any(r.get("demo",False) for r in rows)
+    unverified_auto=any((r.get("environment") or {}).get("label_source")=="auto_pips" for r in rows)
     if synthetic and not args.allow_synthetic: raise ValueError("Synthetic data forbidden")
     train,val,cal,screen,test=split_for_deployment(rows,args.seed)
     models={}
@@ -62,7 +65,7 @@ def main():
     if "fusion" not in models and not models:
         raise ValueError("No quality-approved training/calibration rows")
     digest=hashlib.sha256(Path(args.dataset).read_bytes()).hexdigest()
-    report={"synthetic":synthetic,"dataset_sha256":digest,"seed":args.seed,"threshold":args.threshold,
+    report={"synthetic":synthetic,"unverified_auto_labels":unverified_auto,"dataset_sha256":digest,"seed":args.seed,"threshold":args.threshold,
             "split_sessions":{k:len({r["session_id"] for r in v}) for k,v in zip(["train","validation","calibration","screening","test"],[train,val,cal,screen,test])},
             "validation":{k:v[1] for k,v in models.items()},"screening":{},"test":{},"test_by_noise":{}}
     for name,(heads,_) in models.items():
@@ -79,14 +82,14 @@ def main():
     report["routed_test"]=routed_evaluation(test,
         {name:v[0] for name,v in models.items()},qualified,args.threshold)
     # One predefined acceptance check applies to the entire frozen routing policy.
-    report["deployment_approved"]=bool(qualified and qualifies(report["routed_test"]["overall"]))
+    report["deployment_approved"]=bool(not synthetic and not unverified_auto and qualified and qualifies(report["routed_test"]["overall"]))
     report["routing_note"]="Modalities are selected on screening sessions. The final test is a one-time acceptance check for the frozen policy. Reusing it for tuning invalidates the result."
-    config_hash=hashlib.sha256(f"{digest}:{args.seed}:{args.threshold}:v2".encode()).hexdigest()
+    config_hash=hashlib.sha256(f"{digest}:{rows[0]['feature_version']}:{args.seed}:{args.threshold}:v2".encode()).hexdigest()
     report["policy_id"]=config_hash[:16]
     out=Path(args.out)
     for name,(heads,_) in models.items():
         artifact={"version":"count-logistic-"+config_hash[:10]+"-"+name,"modality":name,
-                  "feature_version":VERSION,"features":FEATURES,"threshold":args.threshold,
+                  "feature_version":rows[0]["feature_version"],"features":FEATURES,"threshold":args.threshold,
                   "synthetic":synthetic,"heads":heads,"policy_id":report["policy_id"],
                   "required_modalities":sorted(qualified),
                   "supported_sensors":{"fusion":["camera","microphone"],"image_only":["camera"],"audio_only":["microphone"]}[name],

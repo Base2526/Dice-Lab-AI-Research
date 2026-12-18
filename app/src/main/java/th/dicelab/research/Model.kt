@@ -5,8 +5,11 @@ import org.json.JSONObject
 import kotlin.math.*
 
 /** Binary count model per face, exported by research/train.py. No bundled trained model. */
-class CountModel private constructor(val version: String, val threshold: Double, val modality: String,
-    val qualified: Boolean, val policyId: String, val requiredModalities: Set<String>, private val heads: List<Head>) {
+class CountModel private constructor(val version: String, val featureVersion: String, val threshold: Double, val modality: String,
+    val qualified: Boolean, val policyId: String, val requiredModalities: Set<String>, private val heads: List<Head>,
+    private val liteSha256: String?) {
+    private var lite: LiteCountRuntime?=null
+    val runtimeName get()=if(lite!=null) "LiteRT CPU" else "Kotlin CPU"
     private fun uses(i: Int) = when(modality) {
         "image_only" -> i<7
         "audio_only" -> i>=7
@@ -19,20 +22,40 @@ class CountModel private constructor(val version: String, val threshold: Double,
         val h=heads[0]
         return features.indices.filter(::uses).all { kotlin.math.abs((features[it]-h.mean[it])/h.scale[it])<=8.0 }
     }
+    fun attachLite(bytes: ByteArray, golden: String) {
+        require(liteSha256!=null && ModelPackage.sha256(bytes)==liteSha256)
+        val candidate=LiteCountRuntime(bytes)
+        try { ModelPackage.checkGolden(this,candidate,golden) }
+        catch(e: Exception) { candidate.close(); throw e }
+        lite?.close(); lite=candidate
+    }
+    fun close() { lite?.close(); lite=null }
     fun infer(features: DoubleArray): List<Estimate> {
+        require(features.size==Features.names.size && features.all { it.isFinite() })
+        val runtime=lite
+        if(runtime!=null) {
+            try { return probabilities(runtime.logits(features)) }
+            catch(e: Exception) { runtime.close(); lite=null }
+        }
+        return reference(features)
+    }
+    fun reference(features: DoubleArray): List<Estimate> {
         require(features.size == Features.names.size && features.all { it.isFinite() })
-        return heads.mapIndexed { index,h ->
-            val logits=DoubleArray(h.classes.size) { k ->
+        return probabilities(heads.map { h ->
+            DoubleArray(h.classes.size) { k ->
                 (h.bias[k] + features.indices.sumOf { j ->
                     h.weights[k][j]*((if(uses(j)) features[j] else 0.0)-h.mean[j])/h.scale[j]
                 }) / h.temperature
             }
+        }.toTypedArray())
+    }
+    fun probabilities(values: Array<DoubleArray>): List<Estimate> {
+        require(values.size==6 && values.all { it.size==4 && it.all(Double::isFinite) })
+        return values.mapIndexed { index,logits ->
             val max=logits.maxOrNull()!!
             val exps=DoubleArray(logits.size) { exp(logits[it]-max) }
             val sum=exps.sum()
-            val probs=DoubleArray(4)
-            h.classes.forEachIndexed { k,c -> probs[c]=exps[k]/sum }
-            Estimate(index+1,probs)
+            Estimate(index+1,DoubleArray(4) { exps[it]/sum })
         }
     }
     companion object {
@@ -40,7 +63,8 @@ class CountModel private constructor(val version: String, val threshold: Double,
         fun parse(json: String): CountModel {
             val o=JSONObject(json)
             require(!o.optBoolean("synthetic",true)) { "Synthetic model cannot be used for real observations" }
-            require(o.getString("feature_version")==Features.VERSION)
+            val featureVersion=o.getString("feature_version")
+            require(featureVersion in Features.supportedVersions)
             val names=o.getJSONArray("features")
             require((0 until names.length()).map { names.getString(it) } == Features.names)
             val hs=o.getJSONArray("heads")
@@ -81,7 +105,8 @@ class CountModel private constructor(val version: String, val threshold: Double,
                 evaluation.optBoolean("deployment_approved",false) &&
                 passes(evaluation.optJSONObject("screening")?.optJSONObject(modality)) &&
                 passes(evaluation.optJSONObject("routed_test")?.optJSONObject("overall"))
-            return CountModel(o.getString("version"),threshold,modality,qualified,policy,modes,heads)
+            return CountModel(o.getString("version"),featureVersion,threshold,modality,qualified,policy,modes,heads,
+                o.optString("tflite_sha256","").takeIf { it.isNotBlank() })
         }
     }
 }

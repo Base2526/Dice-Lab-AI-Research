@@ -8,20 +8,39 @@ from scipy.special import softmax
 FEATURES = ["duration_s","speed_mean_px","speed_max_px","speed_std_px","track_quality",
             "brightness","sharpness","audio_rms","audio_peak","audio_filtered_centroid_hz",
             "audio_filtered_flux","audio_filtered_onsets_per_s","audio_filtered_interval_s","audio_snr_db"] + [f"filtered_mfcc_{i}" for i in range(13)]
-VERSION = "motion-audio-v2"
+LEGACY_VERSION = "motion-audio-v2"
+VERSION = "motion-audio-v3"
+CYCLE_VERSION = "motion-audio-cycle-v1"
+SUPPORTED_VERSIONS = {LEGACY_VERSION, VERSION, CYCLE_VERSION}
 
-def load(path, allow_synthetic=False):
+def load(path, allow_synthetic=False, feature_version=None, allow_auto_labels=False):
+    if feature_version is not None and feature_version not in SUPPORTED_VERSIONS:
+        raise ValueError("Unsupported feature version")
     rows, seen = [], set()
     for line_no, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
         r = json.loads(line)
-        # Corrections remain exportable for audit, but need independent review before training.
-        if r.get("truth_audit"):
+        # A late manual label has no verified reveal time and may cross a device reboot.
+        env = r.get("environment") or {}
+        audit = r.get("truth_audit") or []
+        # An automatically read label can be independently reviewed in the app.
+        verified_auto = (env.get("label_source")=="manual_verified" and
+                         env.get("original_label_source")=="auto_pips" and
+                         bool(env.get("verified_at_epoch_ms")) and
+                         (not audit or audit[-1].get("new_truth")==r.get("truth")))
+        if audit and not verified_auto:
+            continue
+        if env.get("cycle_invalid") or env.get("label_source") == "manual_late":
+            continue
+        # Visible-pip detection is heuristic and needs independent verification.
+        if env.get("label_source") == "auto_pips" and not allow_auto_labels:
             continue
         if r.get("demo", False) and not allow_synthetic:
             continue
-        if r.get("feature_version") != VERSION:
+        if r.get("feature_version") not in SUPPORTED_VERSIONS:
+            continue
+        if feature_version is not None and r.get("feature_version") != feature_version:
             continue
         if not r.get("truth") or len(r["truth"]) != 3 or any(type(x) is not int or not 1 <= x <= 6 for x in r["truth"]):
             continue
@@ -36,6 +55,8 @@ def load(path, allow_synthetic=False):
         rows.append(r)
     if not rows:
         raise ValueError("No complete rows")
+    if len({r["feature_version"] for r in rows}) != 1:
+        raise ValueError("Mixed feature versions: select one version before training")
     return rows
 
 def modality_rows(rows, modality):

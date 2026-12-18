@@ -1,0 +1,4 @@
+-r requirements.txt
+flatbuffers>=24.3
+tflite==2.18.0
+ai-edge-litert>=2.0,<3
