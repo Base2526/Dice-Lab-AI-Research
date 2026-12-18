@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["version","policy_id","modality","required_modalities","feature_version","features","threshold","synthetic","dataset_sha256","calibration_version","supported_sensors","heads","evaluation"],
+  "properties": {
+    "version": {"type":"string"},
+    "policy_id": {"type":"string"},
+    "modality": {"enum":["fusion","image_only","audio_only"]},
+    "required_modalities": {"type":"array","items":{"enum":["fusion","image_only","audio_only"]},"uniqueItems":true},
+    "feature_version": {"const":"motion-audio-v2"},
+    "features": {"type":"array","minItems":27,"maxItems":27,"items":{"type":"string"}},
+    "threshold": {"type":"number","minimum":0,"maximum":1},
+    "synthetic": {"type":"boolean"},
+    "dataset_sha256": {"type":"string"},
+    "calibration_version": {"type":"string"},
+    "supported_sensors": {"type":"array","items":{"type":"string"}},
+    "heads": {"type":"array","minItems":6,"maxItems":6},
+    "evaluation": {"type":"object","required":["screening","test","routed_test","deployment_approved"]}
+  }
+}

@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "id",
+    "session_id",
+    "round",
+    "started_ns",
+    "stopped_ns",
+    "locked_ns",
+    "revealed_ns",
+    "feature_version",
+    "features",
+    "truth",
+    "demo",
+    "quality_ok",
+    "environment"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10
+    },
+    "started_ns": {
+      "type": "integer"
+    },
+    "stopped_ns": {
+      "type": "integer"
+    },
+    "locked_ns": {
+      "type": "integer"
+    },
+    "revealed_ns": {
+      "type": "integer"
+    },
+    "feature_version": {
+      "const": "motion-audio-v2"
+    },
+    "features": {
+      "type": "array",
+      "minItems": 27,
+      "maxItems": 27,
+      "items": {
+        "type": "number"
+      }
+    },
+    "truth": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 6
+      }
+    },
+    "quality_ok": {
+      "type": "boolean"
+    },
+    "demo": {
+      "type": "boolean"
+    },
+    "selected_number": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 6
+    },
+    "hypothesis_number": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 6
+    },
+    "environment": {
+      "type": "object",
+      "properties": {
+        "noise_category": {
+          "type": "string"
+        },
+        "environment_id": {
+          "type": "string"
+        },
+        "visual_good": {
+          "type": "boolean"
+        },
+        "audio_good": {
+          "type": "boolean"
+        },
+        "sync_ok": {
+          "type": "boolean"
+        },
+        "estimated_snr": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "audio_clipping": {
+          "type": "number"
+        },
+        "raw_impact_times_s": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "filtered_impact_times_s": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  }
+}
